@@ -103,27 +103,12 @@ test('early: malformed/missing source fields and HTTP errors do not fall back to
   const {result:r}=await read({error:true});assert.equal(r.reason,'github_read_failed');
   assert.equal(r.executor.state,'unknown');
 });
-test('early: isolate Hermes, preserve exact dispatch gates from 6a2378a',()=>{
-  const sha=s=>require('node:crypto').createHash('sha256').update(s).digest('hex');
-  const workflow=fs.readFileSync(path.join(root,'.github/workflows/agent-dispatch.yml'),'utf8').replaceAll('\r\n','\n');
-  const start=workflow.indexOf('  agent:\n'), end=workflow.indexOf('    name: cloud-agent-dispatch\n',start);
-  const last=workflow.indexOf('\n  hermes:\n',end);
-  assert.ok(start>0 && end>start && last>end);
-  const inserted=workflow.slice(last+1);
-  assert.ok(inserted.includes("vars.HERMES_ISOLATED != ''"));
-  assert.ok(inserted.includes("github.actor == 'github-actions[bot]'"));
-  assert.ok(inserted.includes('window["task_hash"]'));
-  assert.ok(inserted.includes('permissions: {}'));
-  assert.ok(inserted.includes("github.run_attempt == '1'"));
-  assert.ok(inserted.includes('digest(task) == body["contract_sha256"]'));
-  assert.doesNotMatch(inserted,/self-hosted|uses:|secrets\.|contents: write|git push|opencode/i);
-  const agent=workflow.slice(start,end);
-  assert.ok(agent.includes("startsWith(github.event.client_payload.task.task_id, 'bh-') == false"));
-  assert.ok(agent.includes("github.event.client_payload.task.route != 'hermes-isolated-v1'"));
-  assert.ok(agent.includes("!github.event.client_payload.contract_sha256"));
-  assert.equal(sha(inserted),'3851ee69b0c4387a259f5cc14efcd53def9fbb45d715dc250c8e398da128a32a');
-  assert.equal(sha(workflow.slice(0,start)+'  agent:\n'+workflow.slice(end,last)),
-    'deb50518a0d9f20ad76f696177ed5dc107f57b9fea3cce00bf29001a726760bf');
+test('early: workflow only adds run-name; permissions, Gates and execution stay byte-identical',()=>{
+  const baseline=fs.readFileSync(path.join(__dirname,'fixtures/r5-agent-dispatch-baseline.yml'),'utf8');
+  assert.equal(require('node:crypto').createHash('sha256').update(baseline).digest('hex'),'db5aa946e888a6a5ab251bef8f31b5f8048e805076eb0d73cbe20a2dc52cbbe7');
+  const workflow=fs.readFileSync(path.join(root,'.github/workflows/agent-dispatch.yml'),'utf8');
+  const addition='# Exact task identity is visible in GitHub metadata before any job/artifact exists.\nrun-name: personal-ai-task:${{ github.event.client_payload.task.task_id }}\n';
+  assert.ok(workflow.includes(addition));assert.equal(workflow.replace(addition,''),baseline);
 });
 
 test('repair: post-dispatch child registration still discovers its own earlier run',async()=>{
