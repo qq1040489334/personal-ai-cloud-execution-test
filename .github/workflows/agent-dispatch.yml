@@ -17,7 +17,52 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  hermes:
+    # Intake only. No checkout, repository token access, execution or result upload.
+    name: hermes-intake-${{ github.event.client_payload.contract_sha256 }}
+    if: >-
+      vars.HERMES_ISOLATED != '' &&
+      github.actor == github.repository_owner &&
+      github.run_attempt == '1' &&
+      github.event.client_payload.task.route == 'hermes-isolated-v1' &&
+      startsWith(github.event.client_payload.task.task_id, 'bh-')
+    permissions: {}
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Verify isolated contract
+        shell: python
+        env:
+          INTAKE_WINDOW: ${{ vars.HERMES_ISOLATED }}
+        run: |
+          import hashlib, json, os, re, time
+          from pathlib import Path
+          def digest(obj):
+              data = json.dumps(obj, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+              return hashlib.sha256(data.encode()).hexdigest()
+          window = json.loads(os.environ["INTAKE_WINDOW"])
+          event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_bytes())
+          body = event["client_payload"]
+          task = body["task"]
+          template = {k: v for k, v in task.items() if k not in ("task_id", "brain_source")}
+          now = int(time.time())
+          if not (
+              window["sha"] == os.environ["GITHUB_SHA"] and
+              window["start"] <= now < window["end"] <= window["start"] + 1800 and
+              isinstance(window["allowed"], list) and 1 <= len(window["allowed"]) <= 8 and
+              digest(template) in window["allowed"] and
+              set(body) == {"task", "contract_sha256"} and digest(task) == body["contract_sha256"] and
+              re.fullmatch(r"bh-[0-9a-f]{32}", task["task_id"]) and
+              re.fullmatch(r"lab:[A-Za-z0-9_-]{43}", task["brain_source"]) and
+              task["route"] == "hermes-isolated-v1" and task["mode"] == "readonly" and
+              task["risk_level"] == "LOW" and task["expected_files"] == []
+          ):
+              raise SystemExit("Isolated intake denied")
   agent:
+    if: >-
+      startsWith(github.event.client_payload.task.task_id, 'bh-') == false &&
+      github.event.client_payload.task.route != 'hermes-isolated-v1' &&
+      !github.event.client_payload.contract_sha256
     name: cloud-agent-dispatch
     runs-on: ubuntu-latest
     timeout-minutes: 30
