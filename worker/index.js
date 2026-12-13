@@ -1786,6 +1786,17 @@ function safeGithubResponseBody(raw) {
     .replace(/("?(?:token|secret|password|authorization)"?\s*:\s*")([^"\\]*)"/gi, "$1[REDACTED]\"");
 }
 async function dispatchTask(env, contract) {
+  if (env.HERMES_NATIVE) {
+    if (!hermesId(contract.task_id) || contract.brain_source !== env.HERMES_BRAIN_SOURCE ||
+        contract.route !== HERMES_ROUTE) throw Error("UNBOUND_INTAKE");
+    // Private service verifies the exact template and session before forwarding to GitHub.
+    // No GitHub token or native board access is granted to the MCP peer.
+    const res=await env.HERMES_NATIVE.fetch("https://local.invalid/dispatches", {
+      method:"POST", body:JSON.stringify({event_type:EVENT_TYPE,
+        client_payload:{task:contract,contract_sha256:await contractDigest(contract)}})
+    });
+    return {ok:res.status===204,status:res.status,requestId:res.headers.get("x-github-request-id"),bodySafe:null};
+  }
   const res = await fetch(`${API}/repos/${env.GITHUB_REPO}/dispatches`, {
     method: "POST",
     headers: ghHeaders(env),
@@ -2036,7 +2047,7 @@ async function findArtifact(env, name, readOptions = {}) {
   artifacts.sort((a, b) => String(b.created_at).localeCompare(String(a.created_at)));
   return artifacts[0];
 }
-async function downloadArtifactJson(env, artifactId) {
+async function downloadArtifactJson(env, artifactId, preserveNanos = false) {
   const url = `${API}/repos/${env.GITHUB_REPO}/actions/artifacts/${artifactId}/zip`;
   let res = await fetch(url, { headers: ghHeaders(env), redirect: "manual" });
   if (res.status >= 300 && res.status < 400) {
@@ -2048,7 +2059,9 @@ async function downloadArtifactJson(env, artifactId) {
   const files = unzipSync(new Uint8Array(await res.arrayBuffer()));
   const name = Object.keys(files).find((n) => n.endsWith(RESULT_FILENAME));
   if (!name) throw new Error(`${RESULT_FILENAME} not found in artifact`);
-  return JSON.parse(new TextDecoder().decode(files[name]));
+  const text = new TextDecoder().decode(files[name]);
+  // Older native receipts stored nanoseconds as integers beyond JS safe precision.
+  return JSON.parse(preserveNanos ? text.replace(/("at_ns"\s*:\s*)(\d{16,20})(?=\s*[,}])/g,'$1"$2"') : text);
 }
 async function getArtifactWorkflowRun(env, artifact, readOptions = {}) {
   const runId = artifact?.workflow_run?.id;
@@ -2977,6 +2990,42 @@ async function retryDispatchTask(env, args) {
   };
   return { isError: false, text: JSON.stringify(result2), structuredContent: result2 };
 }
+// Only an isolated deployment with a trusted conversation binding may opt in.
+// The request cannot select a repository, runner, or different source.
+const HERMES_ROUTE = "hermes-isolated-v1";
+const hermesId = id => typeof id === "string" && /^bh-[a-f0-9]{32}$/.test(id);
+const invalidHermes = text => ({ isError:true, text });
+async function contractDigest(c) {
+  return hash(JSON.stringify(c, Object.keys(c).sort()));
+}
+async function reserveHermes(env, args, c) {
+  if (!env.HERMES_BRAIN_SOURCE || !env.ASSET_DB || !env.TASK_REGISTRY ||
+      !hermesId(args.task_id) || args.brain_source !== env.HERMES_BRAIN_SOURCE ||
+      !/^(moon|chatgpt|lab):[A-Za-z0-9_-]{6,128}$/.test(args.brain_source) ||
+      args.mode !== "readonly" || c.expected_files.length || c.project_id || c.parent_task_id || c.root_task_id ||
+      typeof args.goal !== "string" || c.goal.trim().length > 240 ||
+      !Array.isArray(args.permissions) || args.permissions.length > 4 ||
+      args.permissions.some(k=>!["text","count","codex-review","codex-engineering"].includes(k)) ||
+      c.instructions.length>3 || c.acceptance.length>4 ||
+      !args.instructions.every(x=>typeof x==="string" && /^[a-z]{1,16} [A-Za-z]{1,24}$/.test(x)) ||
+      !args.acceptance.every(x=>typeof x==="string" &&
+        /^(?:[a-z]+=[a-zA-Z0-9!?.-]{1,32}|evidence:independent-review|engineering:atomic-claim)$/.test(x)))
+    return invalidHermes("INVALID_OR_UNBOUND_ISOLATED_REQUEST");
+  Object.assign(c, { task_id:args.task_id, brain_source:args.brain_source, route:HERMES_ROUTE,
+                     permissions:[...new Set(args.permissions)].sort() });
+  const key = "hermes:"+c.task_id;
+  const fingerprint = await contractDigest(c);
+  const claim = await claimDispatchMarker(env,key,c.task_id,"ISOLATED_RESERVATION",
+      new Date().toISOString(),fingerprint);
+  if (claim.claimed) return null;
+  if (claim.status !== "duplicate") return invalidHermes("DISPATCH_MARKER_UNAVAILABLE");
+  const previous = await env.ASSET_DB.prepare(
+      "SELECT review_note FROM task_dispatch_markers WHERE dispatch_key = ?").bind(dispatchMarkerKey(key)).first();
+  if (previous?.review_note !== fingerprint) return invalidHermes("TASK_ID_CONFLICT");
+  const task = await readTask(env,c.task_id);
+  return {isError:false, text:JSON.stringify({task_id:c.task_id, idempotent:true, submitted:false,
+      dispatch_state:task?.dispatch_state ?? "RECONCILE_REGISTRATION", action:"READ_ORIGINAL_ONLY"})};
+}
 async function toolSubmitTask(env, args) {
   const contract = buildContract(args.goal, args.instructions, args.acceptance, args.expected_files, {
     project_id: args.project_id,
@@ -2985,12 +3034,18 @@ async function toolSubmitTask(env, args) {
   }, args.mode);
   const errors = validateContract(contract);
   if (errors.length) return { isError: true, text: `INVALID_TASK: ${errors.join("; ")}` };
+  const isolated = env.HERMES_BRAIN_SOURCE || ["task_id","brain_source","permissions"].some(k=>k in args);
+  if (isolated) {
+    const reserved = await reserveHermes(env,args,contract);
+    if (reserved) return reserved;
+  }
   try {
     await recordTask(env, contract, {
       dispatchState: TASK_DISPATCH_STATE_PENDING,
       dispatchAttempt: 1
     });
   } catch {
+    if (isolated) return invalidHermes("REGISTRATION_UNCONFIRMED_NO_DISPATCH");
   }
   let dispatch;
   try {
@@ -3016,6 +3071,11 @@ async function toolSubmitTask(env, args) {
       })
     };
   }
+  if (isolated) await finalizeDispatchMarker(env,"hermes:"+contract.task_id,{
+    state:dispatch.ok?DISPATCH_STATE_DISPATCHED:DISPATCH_STATE_FAILED,
+    dispatchStatus:dispatch.ok?"accepted":"github_rejected", httpStatus:dispatch.status,
+    requestId:dispatch.requestId, dispatchedAt:dispatch.ok?new Date().toISOString():null
+  });
   if (!dispatch.ok) {
     await updateDispatchLease(env, contract.task_id, {
       dispatchState: TASK_DISPATCH_STATE_FAILED,
@@ -3097,7 +3157,14 @@ async function toolListPendingResults(env, args) {
 }
 function buildTaskResult(taskId, data, artifact, run) {
   const raw = data && typeof data === "object" && !Array.isArray(data) ? data : {};
-  const executionStatus = data ? verifiedResultStatus(raw.status, run) : EXECUTION_STATUS_PENDING;
+  let executionStatus = data ? verifiedResultStatus(raw.status, run) : EXECUTION_STATUS_PENDING;
+  // A successful artifact upload is not an acceptance decision.
+  if (hermesId(taskId) && data) {
+    executionStatus = run?.status !== "completed" ? EXECUTION_STATUS_PENDING :
+      run.conclusion !== "success" ? EXECUTION_STATUS_BLOCKED :
+      raw.status === "REVIEW" ? EXECUTION_STATUS_PENDING :
+      [EXECUTION_STATUS_PASS, EXECUTION_STATUS_FAIL].includes(raw.status) ? raw.status : EXECUTION_STATUS_BLOCKED;
+  }
   const result = {
     task_id: taskId,
     status: executionStatus,
@@ -3380,6 +3447,7 @@ async function toolGetTaskExecutionStatus(env, args) {
 async function toolGetTaskResult(env, args) {
   const taskId = String(args.task_id ?? "");
   if (!taskId) return { isError: true, text: "INVALID_INPUT: task_id required" };
+  if (env.HERMES_NATIVE) return nativeTaskResult(env,taskId);
   let artifact;
   try {
     artifact = await findArtifact(env, `execution_result-${taskId}`);
@@ -3392,7 +3460,7 @@ async function toolGetTaskResult(env, args) {
   }
   let data;
   try {
-    data = await downloadArtifactJson(env, artifact.id);
+    data = await downloadArtifactJson(env, artifact.id, hermesId(taskId));
   } catch (err2) {
     return { isError: true, text: `GITHUB_READ_FAILED: ${err2.message}` };
   }
@@ -3403,8 +3471,169 @@ async function toolGetTaskResult(env, args) {
   } catch (err2) {
     return { isError: true, text: `GITHUB_READ_FAILED: ${err2.message}` };
   }
-  const result = await finalizeTaskResult(env, taskId, buildTaskResult(taskId, data, artifact, run));
+  return checkedTaskResult(env,taskId,data,artifact,run);
+}
+async function nativeTaskResult(env,taskId,statusOnly=false) {
+  const task=hermesId(taskId) && await readTask(env,taskId);
+  const c=task?.dispatch_contract;
+  if (!c || c.brain_source!==env.HERMES_BRAIN_SOURCE) return invalidHermes("UNBOUND_NATIVE_READ");
+  let report;
+  try {
+    const response=await env.HERMES_NATIVE.fetch("https://local.invalid/results/"+taskId,{method:"GET"});
+    if (!response.ok) throw Error();
+    report=await response.json();
+  } catch { return invalidHermes("NATIVE_READ_UNAVAILABLE"); }
+  if (!report || typeof report!=="object") return invalidHermes("NATIVE_READ_UNAVAILABLE");
+  const {run,data,phase,progress}=report;
+  if (report.task_id!==taskId || (run && (run.task_id!==taskId || run.contract_sha256!==await contractDigest(c) ||
+      run.kind!=="intake_only" || run.head_sha!==env.HERMES_INTAKE_SHA || run.run_attempt!==1 ||
+      !positiveSourceInteger(run.id) || !positiveSourceInteger(run.job_id) || !positiveSourceInteger(run.skipped_job_id) ||
+      run.actor!==(env.HERMES_HOSTED_STAGE==="1"?"github-actions[bot]":env.GITHUB_REPO.split("/")[0]) ||
+      run.job_id===run.skipped_job_id ||
+      run.event!=="repository_dispatch" || run.path!==TASK_WORKFLOW_PATH ||
+      run.repository_full_name!==env.GITHUB_REPO || run.display_title!==TASK_RUN_TITLE_PREFIX+taskId ||
+      run.status!=="completed" || run.conclusion!=="success")) || (data && (!run || data.task_id!==taskId)))
+    return invalidHermes("UNVERIFIED_PRIVATE_INTAKE");
+  if (progress) {
+    const events=progress.evidence?.history;
+    if (!run || data || !["RUNNING","RECONCILE"].includes(phase) || progress.kind!=="native_progress" ||
+        progress.executor!=="hermes" || progress.status!=="PENDING" || progress.closed!==false ||
+        progress.task_id!==taskId || progress.brain_source!==c.brain_source ||
+        progress.contract_sha256!==run.contract_sha256 || !positiveSourceInteger(progress.run_id) ||
+        !/^t_[0-9a-f]+$/.test(progress.native_id) || !Array.isArray(events) ||
+        (events.length && (events[0]?.event!=="claimed" || events[0]?.executor!=="hermes")) ||
+        events.some(e=>e?.task_id!==taskId || e.native_id!==progress.native_id || e.run_id!==progress.run_id ||
+          !["claimed","assigned","executed","checked","returned","aggregated","bot_error",
+            "escalation_requested","codex_receipt","recheck_escalation_only"].includes(e.event)))
+      return invalidHermes("UNVERIFIED_NATIVE_PROGRESS");
+  } else if (data) {
+    const checked=await checkedTaskResult(env,taskId,data,null,run);
+    if (!statusOnly || checked.isError) return checked;
+  } else if (!["REGISTERED","INTAKE_PENDING","INTAKE_VERIFIED","RECONCILE","BLOCKED"].includes(phase) ||
+      (phase==="INTAKE_VERIFIED" && !run)) return invalidHermes("INVALID_PRIVATE_STATE");
+  const result={task_id:taskId,dispatch_state:task.dispatch_state,source:"github_and_hermes",
+    intake:run??null,status:data?.status??(phase==="BLOCKED"?"BLOCKED":"PENDING"),
+    phase:data?"RECEIPT":phase,reason:data?.execution_summary??report.reason??null,
+    history:data?.evidence.history??progress?.evidence.history??[],
+    native_id:data?.native_id??progress?.native_id??null,run_id:data?.run_id??progress?.run_id??null,
+    brain_review:"PENDING",closed:false};
+  return {isError:false,text:JSON.stringify(result),structuredContent:result};
+}
+async function checkedTaskResult(env,taskId,data,artifact,run) {
+  if (hermesId(taskId)) {
+    const c = (await readTask(env,taskId))?.dispatch_contract;
+    if (!c || c.route !== HERMES_ROUTE || data.brain_source !== c.brain_source ||
+        data.contract_sha256 !== await contractDigest(c) || data.executor_identity !== "hermes-internal" ||
+        run.path !== TASK_WORKFLOW_PATH || run.repository_full_name !== env.GITHUB_REPO ||
+        run.event !== "repository_dispatch" || run.display_title !== TASK_RUN_TITLE_PREFIX+taskId ||
+        (!env.HERMES_NATIVE && run.id !== artifact.workflow_run.id) || data.closed !== false || data.brain_review !== "PENDING" ||
+        !["PASS","FAIL","REVIEW","BLOCKED"].includes(data.status) ||
+        JSON.stringify(data.tests)!==JSON.stringify(c.acceptance) ||
+        !Array.isArray(data.artifacts) || !Array.isArray(data.evidence?.history))
+      return invalidHermes("UNVERIFIED_HERMES_RECEIPT");
+    for (const a of data.artifacts)
+      if (a.task_id !== taskId || typeof a.content !== "string" || a.sha256 !== await hash(a.content))
+        return invalidHermes("ARTIFACT_DIGEST_MISMATCH");
+    const history = data.evidence.history;
+    const last = history.at(-1);
+    if (history[0]?.event!=="claimed" || history[0].executor!=="hermes" ||
+        history.some(e=>e?.task_id!==taskId || e.native_id!==data.native_id) ||
+        last?.to!==c.brain_source || last.run_id!==data.run_id ||
+        last.event!==(data.status==="BLOCKED"?"blocked":"handoff"))
+      return invalidHermes("INCONSISTENT_HERMES_HISTORY");
+    // An unavailable reviewer still needs a verifiable request on the original card.
+    if (!validHermesEscalation(c,data,history)) return invalidHermes("UNVERIFIED_ESCALATION");
+    if (data.status==="REVIEW") {
+      const answer = data.artifacts.at(-1), request = history.findLast(e=>e.event==="escalation_requested")?.request;
+      if (!request || !c.permissions.includes("codex-"+request.kind) ||
+          request.task_id!==taskId || !answer?.thread_id || answer.executor!=="Codex CLI --oss" ||
+          !history.some(e=>e.event==="codex_receipt" && e.thread_id===answer.thread_id && e.sha256===answer.sha256) ||
+          answer.request_sha256!==await hash(canonicalJson(request)))
+        return invalidHermes("UNVERIFIED_ESCALATION");
+    }
+    if (data.status === "PASS") {
+      const outputs = new Map(data.artifacts.map(a=>[a.role,a]));
+      const expected = new Map(c.acceptance.map(x=>x.split("=")));
+      if (!outputs.size || c.acceptance.length!==c.instructions.length || !validInternalPass(c,data,history) ||
+          data.artifacts.some(a=>a.runtime!=="Hermes.AIAgent" || !a.turn_id || !a.session_id) ||
+          [...outputs.values()].some(a=>!Array.isArray(a.operations) || !a.operations.length ||
+            !history.some(e=>e.event==="executed" && e.session_id===a.session_id && e.sha256===a.sha256) ||
+            !history.some(e=>e.event==="checked" && e.subtask===a.subtask && e.attempt===a.attempt && e.verdict==="PASS") ||
+            a.operations.some(op=>!expected.has(op)) ||
+            a.content!==a.operations.map(op=>expected.get(op)).join("\n")) ||
+          c.instructions.some(x=>![...outputs.values()].some(a=>a.operations.includes(x.split(" ")[0]))))
+        return invalidHermes("UNVERIFIED_HERMES_CHECKS");
+    }
+  }
+  // A private read is strictly read-only. In particular do not emit production completion events.
+  const built=buildTaskResult(taskId, data, artifact, run);
+  const result=env.HERMES_NATIVE ? built : await finalizeTaskResult(env,taskId,built);
+  if (hermesId(taskId)) {
+    Object.assign(result,{hermes_status:data.status, brain_review:"PENDING",closed:false});
+    // Keep the complete audit envelope, including rejected attempts, untouched.
+    if (data.status==="PASS") result.artifacts=[...new Map(data.artifacts.map(a=>[a.role,a])).values()];
+  }
   return { isError: false, text: JSON.stringify(result), structuredContent: result };
+}
+function validHermesEscalation(c,data,history) {
+  const requests=history.filter(e=>e.event==="escalation_requested");
+  if (!requests.length) return data.status!=="REVIEW" &&
+    !history.some(e=>e.event==="codex_receipt" || e.event==="recheck_escalation_only" ||
+      (e.event==="blocked" && /^CODEX_(INTERFACE_UNAVAILABLE|UNAVAILABLE|RECEIPT_UNVERIFIED)/.test(e.reason))) &&
+    data.execution_summary!=="CODEX_INTERFACE_UNAVAILABLE";
+  const prior=data.artifacts.filter(a=>a.runtime==="Hermes.AIAgent");
+  const uncertain=history.find(e=>e.event==="checked" && e.verdict==="UNSURE");
+  const engineering=c.acceptance.includes("engineering:atomic-claim");
+  const review=c.acceptance.includes("evidence:independent-review");
+  const kind=uncertain?"review":engineering?"engineering":"review";
+  const why=uncertain?uncertain.detail:engineering?
+    "Internal text and counting roles cannot repair atomic SQL claim":"No independent witness for the required check";
+  const scope=kind==="review"?
+    "Independently verify the supplied outputs against the acceptance checks. Give a verdict and one reason.":
+    "Propose a single atomic SQLite conditional UPDATE replacing a racy SELECT status followed by UPDATE on tasks(id,status). Only claim a ready row by id and return its id. No execution.";
+  const request={task_id:c.task_id,kind,reason:why,scope,previous:prior,acceptance:c.acceptance};
+  if (!["BLOCKED","REVIEW"].includes(data.status) || !prior.length ||
+      (!uncertain && !engineering && !review) || (engineering && review) || !why ||
+      !c.permissions.includes("codex-"+kind) ||
+      requests.at(-1).run_id!==data.run_id ||
+      new Set(requests.map(e=>e.run_id)).size!==requests.length ||
+      !prior.every(a=>history.some(e=>e.event==="executed" && e.session_id===a.session_id &&
+        e.subtask===a.subtask && e.sha256===a.sha256))) return false;
+  return requests.every(e=>canonicalJson(e.request)===canonicalJson(request) &&
+    history.some(a=>a.event==="claimed" && a.executor==="hermes" && a.run_id===e.run_id));
+}
+function validInternalPass(c,data,history) {
+  const allowed={lower:"editor",upper:"editor",length:"counter"};
+  const groups=new Map();
+  for (const item of c.instructions) {
+    const op=item.split(" ")[0], role=allowed[op];
+    if (!Object.hasOwn(allowed,op) || !c.permissions.includes(role==="editor"?"text":"count")) return false;
+    if (!groups.has(role)) groups.set(role,[]);
+    groups.get(role).push(op);
+  }
+  const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+  let index=1, artifact=0;
+  const next=()=>history[index++]??{};
+  if (history.some(e=>e.run_id!==data.run_id) ||
+      new Set(data.artifacts.map(a=>a.session_id)).size!==data.artifacts.length) return false;
+  for (const [role,ops] of groups) {
+    const subtask=c.task_id+"/"+role;
+    for(let attempt=1;attempt<=2;attempt++){
+      const a=data.artifacts[artifact++], assign=next(), executed=next(), check=next();
+      if (!a || a.role!==role || a.attempt!==attempt || !same(ops,a.operations) ||
+          [a,assign,executed,check].some(v=>v.subtask!==subtask) ||
+          assign.event!=="assigned" || assign.attempt!==attempt || assign.role!==role || !same(ops,assign.operations) ||
+          executed.event!=="executed" || executed.session_id!==a.session_id || executed.sha256!==a.sha256 ||
+          check.event!=="checked" || check.attempt!==attempt) return false;
+      if (check.verdict==="PASS") break;
+      const back=next();
+      if (attempt!==1 || check.verdict!=="FAIL" || back.event!=="returned" ||
+          back.subtask!==subtask || !back.issue || back.issue!==check.detail) return false;
+    }
+  }
+  const summary=next();
+  return index===history.length-1 && artifact===data.artifacts.length && summary.event==="aggregated" &&
+    same(summary.roles,[...groups.keys()]) && same(summary.outputs,data.artifacts.map(a=>a.sha256));
 }
 function assetSubtype(row, content) {
   if (content && typeof content.subtype === "string" && content.subtype.trim()) return content.subtype.trim();
@@ -4969,6 +5198,32 @@ async function taskReadList(env,args) {
   } catch { return taskReadError('TASK_READ_SOURCE_FAILED'); }
 }
 
+const HERMES_METHODS = ["submit_task","get_task_result","get_task_execution_status"];
+function isolatedTools() {
+  return TOOLS.filter(t=>HERMES_METHODS.includes(t.name)).map(t=>{
+    if (t.name !== "submit_task") return t;
+    const {goal,instructions,acceptance,expected_files}=t.inputSchema.properties;
+    return {...t, description:"Synthetic readonly Hermes task. Reuse task_id on repeated submission.",
+      inputSchema:{type:"object",additionalProperties:false,
+        properties:{goal,instructions,acceptance,expected_files,
+          mode:{type:"string",enum:["readonly"]}, task_id:{type:"string",pattern:"^bh-[a-f0-9]{32}$"},
+          permissions:{type:"array",items:{type:"string",enum:["text","count","codex-review","codex-engineering"]}}},
+        required:["task_id","mode","permissions","goal","instructions","acceptance"]}};
+  });
+}
+// Exercise conversation correlation only on local synthetic calls. Client metadata
+// alone cannot establish that the transport peer is ChatGPT. No remote mode here.
+async function labConversation(env,auth,meta) {
+  const p=auth.payload;
+  if (auth.kind!=="oauth" || !hasWriteScope(auth) || p?.aud!=="mcp" || p.sub!=="owner" ||
+      !Number.isSafeInteger(p.exp) || p.exp<=nowSec() || !env.OAUTH_SIGNING_KEY) return null;
+  const fields=[meta?.["openai/subject"],meta?.["openai/session"]];
+  if (!fields.every(s=>typeof s==="string" && /^[!-~]{1,256}$/.test(s))) return null;
+  const key=await hmacKey(env.OAUTH_SIGNING_KEY);
+  const material=JSON.stringify(["hermes-lab-session-v1",p.sub,...fields]);
+  const tag=await crypto.subtle.sign("HMAC",key,new TextEncoder().encode(material));
+  return "lab:"+bytesToB64url(new Uint8Array(tag));
+}
 async function handleMcp(request, env, cors, auth) {
   let message;
   try {
@@ -4980,6 +5235,26 @@ async function handleMcp(request, env, cors, auth) {
   if (method && method.startsWith("notifications/")) return new Response(null, { status: 202, headers: cors });
   const ok = (result) => json({ jsonrpc: "2.0", id, result }, 200, cors);
   const fail = (code, message2) => json({ jsonrpc: "2.0", id, error: { code, message: message2 } }, 200, cors);
+  if (env.HERMES_BRAIN_SOURCE) {
+    if (!["initialize","ping","tools/list","tools/call"].includes(method) ||
+        !hasWriteScope(auth) || auth.kind!=="oauth") return fail(-32002,"isolated operation unavailable");
+    if (method==="tools/list") return ok({tools:isolatedTools()});
+    if (method==="tools/call") {
+      let source=await labConversation(env,auth,params?._meta);
+      if (!source) return fail(-32002,"missing conversation binding");
+      if(env.HERMES_NATIVE && env.HERMES_REBOUND){
+        // Alias rotation after a local restart requires a fresh server-verified
+        // association for both original conversations. Never accept it in args.
+        const aliases=JSON.parse(env.HERMES_REBOUND);
+        if(Object.keys(aliases).length!==2 || new Set(Object.values(aliases)).size!==2 ||
+           !Object.hasOwn(aliases,source) || !/^lab:[A-Za-z0-9_-]{43}$/.test(aliases[source]))
+          return fail(-32002,"unverified renewed conversation");
+        source=aliases[source];
+      }
+      // Scope this copy to one request. Never mutate a shared Worker binding.
+      env={...env,HERMES_BRAIN_SOURCE:source};
+    }
+  }
   switch (method) {
     case "initialize":
       return ok({
@@ -5017,8 +5292,25 @@ async function handleMcp(request, env, cors, auth) {
       return ok({ tools: isTaskRead(auth) ? taskReadTools() : TOOLS });
     case "tools/call": {
       const name = params.name;
-      const args = params.arguments || {};
+      let args = params.arguments || {};
       let outcome;
+      if (env.HERMES_BRAIN_SOURCE || String(args.task_id??"").trim().startsWith("bh-")) {
+        if (!env.HERMES_BRAIN_SOURCE || !hasWriteScope(auth) ||
+            !HERMES_METHODS.includes(name))
+          return fail(-32002,"isolated task operation unavailable");
+        const schema=isolatedTools().find(t=>t.name===name).inputSchema;
+        if (typeof args!=="object" || Array.isArray(args) ||
+            Object.keys(args).some(k=>!Object.hasOwn(schema.properties,k)) ||
+            schema.required.some(k=>!Object.hasOwn(args,k)))
+          return fail(-32602,"invalid isolated arguments");
+        if (name === "submit_task") {
+          args={...args,brain_source:env.HERMES_BRAIN_SOURCE};
+        } else {
+          const task = hermesId(args.task_id) && await readTask(env,args.task_id);
+          if (!task || task.dispatch_contract?.brain_source !== env.HERMES_BRAIN_SOURCE)
+            return fail(-32002,"isolated source mismatch or unknown task");
+        }
+      }
       if (isTaskRead(auth)) {
         if (name === 'get_task_result') outcome = await taskReadGet(env, args);
         else if (name === 'list_pending_results') outcome = await taskReadList(env, args);
@@ -5029,7 +5321,7 @@ async function handleMcp(request, env, cors, auth) {
       } else if (name === "get_task_execution_status") {
         // Keep existing task authorization without legacy scope defaults.
         if (!hasTaskObservationScope(auth)) return fail(-32002, "mcp scope required");
-        outcome = await toolGetTaskExecutionStatus(env, args);
+        outcome = env.HERMES_NATIVE ? await nativeTaskResult(env,args.task_id,true) : await toolGetTaskExecutionStatus(env, args);
       } else if (name === "get_task_result") {
         if (!hasWriteScope(auth)) return fail(-32002, "mcp scope required");
         outcome = await toolGetTaskResult(env, args);
@@ -5078,6 +5370,18 @@ async function handleMcp(request, env, cors, auth) {
 var index_default = {
   async fetch(request, env) {
     const cors = corsHeaders();
+    // No live conversation attestation is wired. Only a lab identity may
+    // exercise the isolated candidate. A dormant config cannot fall back to
+    // the ordinary dispatch path, even when callers omit all Hermes fields.
+    const privateBinding="HERMES_NATIVE" in env || "HERMES_INTAKE_SHA" in env;
+    const isolatedOK=privateBinding ?
+      (typeof env.HERMES_NATIVE?.fetch==="function" && /^[a-f0-9]{40}$/.test(env.HERMES_INTAKE_SHA) &&
+       env.GITHUB_REPO==="qq1040489334/personal-ai-cloud-execution-test" && !env.GITHUB_TOKEN) :
+      (env.GITHUB_REPO==="sandbox/isolated" && env.GITHUB_TOKEN==="fixture-only");
+    if ("HERMES_ISOLATION_STATE" in env ||
+        ((privateBinding || "HERMES_BRAIN_SOURCE" in env) && (!isolatedOK ||
+          env.HERMES_BRAIN_SOURCE!=="lab:session-v1" || request.url!=="http://localhost/mcp")))
+      return json({error:"HERMES_ISOLATION_DISABLED"},503,cors);
     const url = new URL(request.url);
     const origin = originOf(request);
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
