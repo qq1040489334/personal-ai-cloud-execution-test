@@ -1,4 +1,5 @@
 name: cloud-agent-dispatch
+# Codex migration staging branch: verify runner identity and canary before any default-branch cutover.
 # Exact task identity is visible in GitHub metadata before any job/artifact exists.
 run-name: personal-ai-task:${{ github.event.client_payload.task.task_id }}
 
