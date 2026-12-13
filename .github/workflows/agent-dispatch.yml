@@ -86,8 +86,6 @@ jobs:
           fi
 
       - name: Gate 3 - secret leak check (fail-closed)
-        env:
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
         run: git show "${{ steps.base.outputs.base }}:scripts/secret_guard.py" | python - "${{ steps.base.outputs.base }}"
 
       - name: Push (credentials added only here)
