@@ -127,6 +127,7 @@ jobs:
         env:
           JOB_STATUS: ${{ job.status }}
           PUSH_OUTCOME: ${{ steps.push.outcome }}
+          CODEX_DISPATCH_OUTCOME: ${{ steps.codex_dispatch.outcome }}
         run: |
           if [ -f "$RUNNER_TEMP/task.json" ]; then
             BASE="${{ steps.base.outputs.base }}"
@@ -138,13 +139,15 @@ jobs:
               rm -f "$RUNNER_TEMP/execution_result.json"
             fi
             if [ ! -s "$RUNNER_TEMP/execution_result.json" ]; then
-              python - "$RUNNER_TEMP/task.json" "$RUNNER_TEMP/execution_result.json" "$JOB_STATUS" "$PUSH_OUTCOME" <<'PY'
+              python - "$RUNNER_TEMP/task.json" "$RUNNER_TEMP/execution_result.json" "$JOB_STATUS" "$PUSH_OUTCOME" "$CODEX_DISPATCH_OUTCOME" <<'PY'
           import json,sys
-          src,out,job_status,push_outcome=sys.argv[1:]
+          src,out,job_status,push_outcome,codex_outcome=sys.argv[1:]
           d=json.load(open(src))
           if isinstance(d,str): d=json.loads(d)
-          failure_stage = "push" if push_outcome == "failure" else "workflow"
-          r={"task_id":d.get("task_id",""),"status":"failure","summary":"Codex cloud dispatch is not configured for this workflow; no executor was started","failure_stage":failure_stage,"job_status":job_status,"push_outcome":push_outcome}
+          blocked = codex_outcome == "failure"
+          failure_stage = "codex_dispatch_not_configured" if blocked else ("push" if push_outcome == "failure" else "workflow")
+          summary = "Codex cloud dispatch is not configured for this workflow; no executor was started" if blocked else "cloud-agent-dispatch terminated before normal result publication"
+          r={"task_id":d.get("task_id",""),"status":"failure","summary":summary,"failure_stage":failure_stage,"job_status":job_status,"push_outcome":push_outcome}
           json.dump(r,open(out,"w"),ensure_ascii=False,indent=2)
           PY
             fi
