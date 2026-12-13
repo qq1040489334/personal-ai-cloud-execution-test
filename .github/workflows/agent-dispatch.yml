@@ -40,10 +40,8 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install opencode + pytest
-        run: |
-          npm install -g @opencode/cli@2.1.1
-          python -m pip install --quiet pytest
+      - name: Install pytest
+        run: python -m pip install --quiet pytest
 
       - name: Record base revision
         id: base
@@ -57,14 +55,11 @@ jobs:
       - name: Gate 1 - validate task contract (fail-closed)
         run: git show "${{ steps.base.outputs.base }}:scripts/task_contract.py" | python - "$RUNNER_TEMP/task.json"
 
-      - name: Run OpenCode agent (execute task contract)
-        env:
-          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          OPENCODE_GO_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
-          AGENT_RESULT_PATH: ${{ runner.temp }}/agent_result.json
+      - name: Require configured Codex dispatch
+        id: codex_dispatch
         run: |
-          CONTRACT="$(cat "$RUNNER_TEMP/task.json")"
-          opencode run --standalone --auto --model opencode-go/deepseek-v4.1-flash "You are working in a git repository in the current directory. Execute this structured task contract (JSON): ${CONTRACT}. Hard rules: within the repository, modify only paths explicitly listed in task.expected_files; never touch .github/workflows/, secret/token/credential/.env/.pem/.key paths; never delete files. For result publication, you may additionally write ${AGENT_RESULT_PATH} in the runner's temporary directory. Steps: 1) read the files; 2) implement the instructions; 3) add or update pytest tests only when their exact paths are explicitly listed in task.expected_files; otherwise run existing tests and perform task-specific validation without creating or modifying repository files outside the allowlist; 4) run: python -m pytest -q and fix failures; 5) run: git add -A && git commit -m 'cloud agent: gpt task'. Before finishing, write your complete structured execution result as a JSON object to ${AGENT_RESULT_PATH}; preserve all result fields and evidence. Keep business outcome fields such as final_status separate from workflow status. At the very end print a line beginning with AGENT_DONE followed by the pytest summary line and the commit hash."
+          echo "BLOCKED: the authorized Codex cloud dispatch integration is not configured for this workflow." >&2
+          exit 1
 
       - name: Gate 2 - scope guard (fail-closed)
         run: git show "${{ steps.base.outputs.base }}:scripts/scope_guard.py" | python - "${{ steps.base.outputs.base }}" "$RUNNER_TEMP/task.json"
@@ -149,7 +144,7 @@ jobs:
           d=json.load(open(src))
           if isinstance(d,str): d=json.loads(d)
           failure_stage = "push" if push_outcome == "failure" else "workflow"
-          r={"task_id":d.get("task_id",""),"status":"failure","summary":"cloud-agent-dispatch terminated before normal result publication","failure_stage":failure_stage,"job_status":job_status,"push_outcome":push_outcome}
+          r={"task_id":d.get("task_id",""),"status":"failure","summary":"Codex cloud dispatch is not configured for this workflow; no executor was started","failure_stage":failure_stage,"job_status":job_status,"push_outcome":push_outcome}
           json.dump(r,open(out,"w"),ensure_ascii=False,indent=2)
           PY
             fi
